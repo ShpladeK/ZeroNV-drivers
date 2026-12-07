@@ -759,7 +759,7 @@ impl RmServer {
                     sm_clock_mhz: if chip_id == 0x1b2 { 2407 } else { 1530 },
                     mem_clock_mhz: if chip_id == 0x1b2 { 14000 } else { 877 },
                     power_limit_mw: if chip_id == 0x1b2 { 575_000 } else { 300_000 },
-                    pcie_gen: if chip_id == 0x1b2 { 5 } else { 3 },
+                    pcie_gen: controls::family_pcie_gen(identity),
                     pcie_width: 16,
                     vram_used_mb: (self.vram_used >> 20) as u32,
                     vram_total_mb: (self.vram_total >> 20) as u32,
@@ -3353,5 +3353,70 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn nvml_telemetry_pcie_gen_follows_the_family_row() {
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+            }
+        };
+        // Same generations as `chip_specs`, which `BUS_GET_INFO_V2` index 0x02 already returns.
+        let cases: &[(ArchFamily, u32, u32)] = &[
+            (ArchFamily::Blackwell2, 0x1b2, 5),
+            (ArchFamily::Ada, 0x190, 4),
+            (ArchFamily::Ampere, 0x172, 4),
+            (ArchFamily::Hopper, 0x180, 5),
+            (ArchFamily::Blackwell1, 0x1a0, 5),
+            (ArchFamily::Rubin, 0x1c0, 6),
+            (ArchFamily::Volta, 0x140, 3),
+            (ArchFamily::Turing, 0x162, 3),
+            (ArchFamily::Pascal, 0x132, 3),
+            (ArchFamily::Maxwell2, 0x122, 3),
+        ];
+        let mut srv = RmServer::new();
+        for &(family, arch_impl, expect) in cases {
+            let id = mk(arch_impl, family);
+            let mut tel_pkt = [0u8; 0x78];
+            make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+                .encode(&mut tel_pkt[..0x30])
+                .unwrap();
+            srv.dispatch_nvl_escape(Some(id), &mut tel_pkt).unwrap();
+            let tel = KmdNvmlTelemetry::decode(&tel_pkt[0x30..0x78]).unwrap();
+            assert_eq!(tel.pcie_gen, expect, "{family:?}");
+
+            let mut bus = [0u8; 12];
+            bus[0..4].copy_from_slice(&1u32.to_le_bytes());
+            bus[4..8].copy_from_slice(&0x02u32.to_le_bytes());
+            assert_eq!(
+                controls::dispatch_rm_control_with_gpu_id(
+                    Some(id),
+                    0x0100,
+                    controls::cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2,
+                    &mut bus
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(
+                u32::from_le_bytes(bus[8..12].try_into().unwrap()),
+                expect,
+                "{family:?} bus info"
+            );
+        }
+
+        let mut absent = [0u8; 0x78];
+        make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+            .encode(&mut absent[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(None, &mut absent).unwrap();
+        let tel = KmdNvmlTelemetry::decode(&absent[0x30..0x78]).unwrap();
+        assert_eq!(tel.pcie_gen, 5);
     }
 }
