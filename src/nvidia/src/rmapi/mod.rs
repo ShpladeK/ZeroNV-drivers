@@ -644,7 +644,9 @@ impl RmServer {
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
                 let total_kb = (self.vram_total >> 10) as u32;
-                let reserved_kb = 420u32 * 1024;
+                // 420 MiB is that 5090 capture. No identity stays on chip id 0x1b2;
+                // every other chip id keeps 0.
+                let reserved_kb = if chip_id == 0x1b2 { 420u32 * 1024 } else { 0 };
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
                 let used_kb = (self.vram_used >> 10) as u32;
                 let free_kb = usable_kb.saturating_sub(used_kb);
@@ -3353,5 +3355,40 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn vram_reserve_stays_on_the_captured_5090() {
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+            }
+        };
+        let reserve_kb = |id: Option<ProbedIdentity>| {
+            let mut srv = RmServer::new();
+            let mut mem_pkt = [0u8; 0x54];
+            make_nvl_hdr(esc_id::KMD_GET_VRAM_MEMORY_INFO, 0x54)
+                .encode(&mut mem_pkt[..0x30])
+                .unwrap();
+            srv.dispatch_nvl_escape(id, &mut mem_pkt).unwrap();
+            let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+            assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
+            assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+            mem.total_vram_kb - mem.usable_vram_kb
+        };
+        assert_eq!(reserve_kb(None), 420 * 1024);
+        assert_eq!(
+            reserve_kb(Some(mk(0x1b2, ArchFamily::Blackwell2))),
+            420 * 1024
+        );
+        assert_eq!(reserve_kb(Some(mk(0x170, ArchFamily::Ampere))), 0);
+        assert_eq!(reserve_kb(Some(mk(0x140, ArchFamily::Volta))), 0);
+        assert_eq!(reserve_kb(Some(mk(0x190, ArchFamily::Ada))), 0);
     }
 }
