@@ -3354,4 +3354,51 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn pointer_clk_domains_stay_on_the_captured_5090() {
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202_id = BootId::decode(0, gb202_boot42);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: gb202_id,
+            arch_family: gb202_id.arch_family().unwrap(),
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let ga102_boot42 = (0x170 << 20) | (0xa << 16) | (0x1 << 12);
+        let ga102_id = BootId::decode(0, ga102_boot42);
+        let ga102 = ProbedIdentity {
+            boot0: 0,
+            boot42: ga102_boot42,
+            boot_id: ga102_id,
+            arch_family: ga102_id.arch_family().unwrap(),
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        assert_eq!(ga102.arch_family, ArchFamily::Ampere);
+        assert_eq!(gb202.arch_family, ArchFamily::Blackwell2);
+        assert_eq!(controls::captured_clk_domain_khz(Some(gb202), 0x1), 2_407_000);
+        assert_eq!(
+            controls::captured_clk_domain_khz(Some(gb202), 0x80),
+            2_407_000
+        );
+        assert_eq!(
+            controls::captured_clk_domain_khz(Some(gb202), 0x1_0000),
+            2_407_000
+        );
+        assert_eq!(
+            controls::captured_clk_domain_khz(Some(gb202), 0x20),
+            14_000_000
+        );
+        assert_eq!(
+            controls::captured_clk_domain_khz(Some(gb202), 0x40),
+            14_000_000
+        );
+        assert_eq!(controls::captured_clk_domain_khz(Some(gb202), 0x2), 0);
+        assert_eq!(controls::captured_clk_domain_khz(Some(ga102), 0x1), 0);
+        assert_eq!(controls::captured_clk_domain_khz(Some(ga102), 0x20), 0);
+        assert_eq!(controls::captured_clk_domain_khz(Some(ga102), 0x2), 0);
+    }
 }

@@ -478,6 +478,12 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x2080_1002 && psize >= 16 {
                 // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list
                 // Each NV2080_CTRL_CLK_INFO entry is 28 bytes (+0x04 domain, +0x08 actualFreq, +0x0c targetFreq).
+                // Only the captured RTX 5090 clocks are written. Other families and other domains get 0.
+                let identity = if !ctx_ptr.is_null() {
+                    unsafe { (*ctx_ptr).adapter.identity }
+                } else {
+                    None
+                };
                 let cnt = u32::from_le_bytes(slice[0x04..0x08].try_into().unwrap()) as usize;
                 let uptr = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
                 if cnt > 0 && cnt <= 32 && uptr != 0 {
@@ -486,11 +492,9 @@ unsafe fn handle_admin_rm_control_nvos54(
                         let ea = uptr.wrapping_add((i * 28) as u64);
                         if unsafe { copy_from_user(ea, &mut entry) } {
                             let dom = u32::from_le_bytes(entry[0x04..0x08].try_into().unwrap());
-                            let freq_khz: u32 = match dom {
-                                0x0000_0020 | 0x0000_0040 => 14_000_000, // MCLK (GDDR7)
-                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000, // GPC/SYS
-                                _ => 1_500_000,
-                            };
+                            let freq_khz = nv_win_core::rmapi::controls::captured_clk_domain_khz(
+                                identity, dom,
+                            );
                             entry[0x08..0x0c].copy_from_slice(&freq_khz.to_le_bytes());
                             entry[0x0c..0x10].copy_from_slice(&freq_khz.to_le_bytes());
                             let _ = unsafe { copy_to_user(ea, &entry) };
