@@ -2420,7 +2420,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
                     out[..0x10].copy_from_slice(inp);
                 }
-                match fill_umdriver_private(ctx.adapter.identity, 1, ctx.rm_server.gpu_id(), out) {
+                match fill_umdriver_private(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                    1,
+                    ctx.rm_server.gpu_id(),
+                    out,
+                ) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
