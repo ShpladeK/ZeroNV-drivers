@@ -760,7 +760,7 @@ fn main() {
         return;
     }
 
-    let mut nv_adapter = None;
+    let mut nv_adapters: Vec<(u32, D3dkmtPhysicalAdapterDeviceIds)> = Vec::new();
     for a in &adapters {
         if a.h_adapter == 0 {
             continue;
@@ -773,16 +773,33 @@ fn main() {
             )
         };
         let _ = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
-        if ids.vendor_id == 0x10DE && ids.device_id == 0x2B85 {
-            nv_adapter = Some(a.h_adapter);
-            break;
+        if ids.vendor_id == 0x10DE {
+            nv_adapters.push((a.h_adapter, ids));
         }
     }
 
-    let Some(h_adapter) = nv_adapter else {
-        eprintln!("RTX 5090 not found");
+    if nv_adapters.is_empty() {
+        eprintln!("No NVIDIA WDDM adapter found");
         return;
-    };
+    }
+
+    println!(
+        "\n=== [1] Discovered NVIDIA WDDM Adapters ({}) ===",
+        nv_adapters.len()
+    );
+    for (idx, (ha, ids)) in nv_adapters.iter().enumerate() {
+        println!(
+            "  [{idx}] hAdapter=0x{ha:08x} PCI={:04x}:{:04x} subsys={:04x}:{:04x} rev=0x{:02x}",
+            ids.vendor_id, ids.device_id, ids.sub_vendor_id, ids.sub_system_id, ids.revision_id
+        );
+    }
+
+    // Prefer RTX 5090 (0x2B85) if present for Wave 14 parity; otherwise probe the first NVIDIA GPU.
+    let (h_adapter, target_ids) = nv_adapters
+        .iter()
+        .copied()
+        .find(|(_, ids)| ids.device_id == 0x2B85)
+        .unwrap_or(nv_adapters[0]);
 
     // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
     let mut dev = D3dkmtCreateDevice {
@@ -960,15 +977,18 @@ fn main() {
     ubuf[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_SIZE_621 as u32).to_le_bytes());
     ubuf[0x0C..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
     if query_adapter_info_raw(h_adapter, 0, &mut ubuf) == 0 {
-        println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) live 621.01 field scan ===");
-        // Search for known values: 0x0600 (Board ID), 0x2b85 (PCI dev), 62101 (driver ver)
+        println!(
+            "\n=== [5] UMDRIVERPRIVATE (0xCDF8) live field scan (PCI 10de:{:04x}) ===",
+            target_ids.device_id
+        );
+        let pci_ven_dev = (target_ids.device_id << 16) | 0x10de;
         for (label, needle) in [
-            ("PCI_DEV_2B85", 0x0000_2b85u32),
-            ("PCI_VEN_DEV", 0x2b85_10deu32),
+            ("PCI_DEV", target_ids.device_id),
+            ("PCI_VEN_DEV", pci_ven_dev),
+            ("BOARD_ID_100", 0x0000_0100u32),
             ("BOARD_ID_600", 0x0000_0600u32),
-            ("DRV_VER_62101", 62101u32),
             ("ARCH_01B0", 0x0000_01b0u32),
-            ("CHIP_01B2", 0x0000_01b2u32),
+            ("ARCH_0190", 0x0000_0190u32),
         ] {
             let mut hits = Vec::new();
             for off in (0..ubuf.len() & !3).step_by(4) {

@@ -341,16 +341,31 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_attached_ids(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+fn handle_gpu_attached_ids(
+    attached_ids: &[u32],
+    fallback_gpu_id: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    // Live-verified [O] on RTX 5090 621.01:
-    // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0] = gpu_id, [1..32] = 0xFFFFFFFF
-    // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0] = gpu_id, [1..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
+    // Live-verified [O] on single-GPU RTX 5090 (621.01) and 3-GPU RTX 5080/4080/4070 Ti SUPER (621.35):
+    // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0..N] = attached IDs, [N..32] = 0xFFFFFFFF
+    // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0..N] = attached IDs, [N..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
     let slots = (params.len() / 4).min(64);
-    wr32(params, 0, gpu_id); // GPU 0 ID
-    for i in 1..slots {
+    let max_gpu_slots = slots.min(32);
+    let mut written = 0usize;
+    for &id in attached_ids {
+        if id != 0 && written < max_gpu_slots {
+            wr32(params, written * 4, id);
+            written += 1;
+        }
+    }
+    if written == 0 && max_gpu_slots > 0 {
+        wr32(params, 0, fallback_gpu_id);
+        written = 1;
+    }
+    for i in written..slots {
         wr32(params, i * 4, u32::MAX);
     }
     NvStatus::OK
@@ -769,6 +784,18 @@ pub fn dispatch_rm_control_with_gpu_id(
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    let single = [gpu_id];
+    dispatch_rm_control_with_attached_ids(identity, gpu_id, &single, control_cmd, params)
+}
+
+#[inline(never)]
+pub fn dispatch_rm_control_with_attached_ids(
+    identity: Option<ProbedIdentity>,
+    gpu_id: u32,
+    attached_ids: &[u32],
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
     let specs = chip_specs(identity);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
@@ -777,7 +804,7 @@ pub fn dispatch_rm_control_with_gpu_id(
         }
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES => handle_sys_features(params),
         cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
-            handle_gpu_attached_ids(gpu_id, params)
+            handle_gpu_attached_ids(attached_ids, gpu_id, params)
         }
         cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(gpu_id, params, false),
         cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(gpu_id, params, true),

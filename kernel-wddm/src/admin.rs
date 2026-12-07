@@ -25,35 +25,134 @@ use nv_win_abi::wddm::{
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
 };
 use nv_win_abi::{NtStatus, NvStatus, RmControl, Wire};
-use nv_win_core::rmapi::{rm_class, RmServer};
+use nv_win_core::rmapi::{rm_class, PeerBar1Info, RmServer};
 
 /// Verified `DeviceType` passed to `IoCreateDeviceSecure` in `nvlddmkm.sys` (`0x141996a55`).
 pub const NV_ADMIN_DEVICE_TYPE: u32 = 0x90DE;
 pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
+
+const MAX_REGISTERED_ADAPTERS: usize = 16;
 
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
+static ADAPTER_REGISTRY: [AtomicPtr<WddmAdapterContext>; MAX_REGISTERED_ADAPTERS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_REGISTERED_ADAPTERS];
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
-/// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
-pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
-    ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
+/// Synchronizes the active attached GPU ID list and peer BAR1 apertures across every
+/// registered adapter's `RmServer`.
+#[inline(never)]
+fn sync_attached_gpu_ids() {
+    let mut ids = [0u32; MAX_REGISTERED_ADAPTERS];
+    let mut peers = [PeerBar1Info::EMPTY; MAX_REGISTERED_ADAPTERS];
+    let mut count = 0usize;
+    for slot in &ADAPTER_REGISTRY {
+        let ptr = slot.load(Ordering::Acquire);
+        if !ptr.is_null() && count < MAX_REGISTERED_ADAPTERS {
+            let ctx = unsafe { &*ptr };
+            let gid = ctx.rm_server.gpu_id();
+            if gid != 0 {
+                ids[count] = gid;
+                peers[count] = PeerBar1Info {
+                    gpu_id: gid,
+                    bar1_phys: ctx.adapter.bar1.physical_address,
+                    bar1_size: ctx.adapter.bar1.size,
+                };
+                count += 1;
+            }
+        }
+    }
+    for slot in &ADAPTER_REGISTRY {
+        let ptr = slot.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let ctx = unsafe { &mut *ptr };
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            ctx.rm_server.set_attached_gpu_ids(&ids[..count]);
+            ctx.rm_server.set_peer_bar1_table(&peers[..count]);
+        }
+    }
 }
 
-/// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
+/// Registers a started `WddmAdapterContext` in the multi-adapter registry so `\\.\NvAdminDevice`
+/// enumerates and routes to all active GPUs (e.g. `0x100`, `0x200`, `0x300`).
+#[inline(never)]
+pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    if ctx.is_null() {
+        return;
+    }
+    for slot in &ADAPTER_REGISTRY {
+        if slot.load(Ordering::Acquire) == ctx {
+            sync_attached_gpu_ids();
+            return;
+        }
+    }
+    for slot in &ADAPTER_REGISTRY {
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                ctx,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            sync_attached_gpu_ids();
+            return;
+        }
+    }
+}
+
+/// Removes a `WddmAdapterContext` from the multi-adapter registry (`StopDevice`/`RemoveDevice`).
+#[inline(never)]
 pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
-    let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
-        ctx,
-        core::ptr::null_mut(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    if ctx.is_null() {
+        return;
+    }
+    let mut removed = false;
+    for slot in &ADAPTER_REGISTRY {
+        if slot
+            .compare_exchange(
+                ctx,
+                core::ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            removed = true;
+        }
+    }
+    if removed {
+        sync_attached_gpu_ids();
+    }
+}
+
+/// Resolves the target `WddmAdapterContext` by `adapter_id` (`gpu_id`), falling back to the
+/// first active adapter when `target_adapter_id == 0` or no exact match exists.
+#[inline(never)]
+fn lookup_adapter_ctx(target_adapter_id: u32) -> *mut WddmAdapterContext {
+    let mut first: *mut WddmAdapterContext = core::ptr::null_mut();
+    for slot in &ADAPTER_REGISTRY {
+        let ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
+        }
+        if first.is_null() {
+            first = ptr;
+        }
+        if target_adapter_id != 0 {
+            let ctx = unsafe { &*ptr };
+            if ctx.rm_server.gpu_id() == target_adapter_id {
+                return ptr;
+            }
+        }
+    }
+    first
 }
 
 // UTF-16LE "\Device\NvAdminDevice"
@@ -394,7 +493,30 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    let live_name: Option<&[u8]> = if !ctx_ptr.is_null() {
+                        let ctx = unsafe { &*ctx_ptr };
+                        if !ctx.gsp_session.is_null() {
+                            let gsp = unsafe { &*ctx.gsp_session };
+                            if gsp.ready && gsp.static_info.gpu_name[0] != 0 {
+                                Some(&gsp.static_info.gpu_name)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(raw) = live_name {
+                        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        let mut name_buf = [0u8; 64];
+                        let n = len.min(name_buf.len() - 1);
+                        name_buf[..n].copy_from_slice(&raw[..n]);
+                        let _ = unsafe { copy_to_user(p_name, &name_buf[..n + 1]) };
+                    } else {
+                        let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    }
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };
@@ -453,7 +575,12 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
-    let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+    let target_adapter_id = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 4 {
+        u32::from_le_bytes(buf[0..4].try_into().unwrap())
+    } else {
+        0
+    };
+    let ctx_ptr = lookup_adapter_ctx(target_adapter_id);
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload

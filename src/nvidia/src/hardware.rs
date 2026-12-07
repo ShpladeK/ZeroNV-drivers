@@ -375,6 +375,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2705,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
         0x2782,
         "NVIDIA GeForce RTX 4070 Ti",
         ArchFamily::Ada,
@@ -636,9 +642,12 @@ mod tests {
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
+            (0x2704, ArchFamily::Ada, Route::BothGsp), // RTX 4080
+            (0x2705, ArchFamily::Ada, Route::BothGsp), // RTX 4070 Ti SUPER
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),
+            (0x2c02, ArchFamily::Blackwell2, Route::GspOnly), // RTX 5080
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked

@@ -394,6 +394,20 @@ pub const fn v3_va_indices(gpu_va: u64) -> [u16; 6] {
     ]
 }
 
+/// Selects the PCIe BAR1 P2P leaf-PTE aperture for `arch`.
+///
+/// Consumer PCIe BAR1 P2P addresses a peer GPU's BAR1 physical bus aperture directly
+/// over PCIe (uncached) rather than via NVLink peer IDs:
+/// - GMMU Ver3 (Hopper / Blackwell): `Aperture::SystemNonCoherent`
+/// - GMMU Ver1/Ver2 (Maxwell .. Ada): `Aperture::SystemCoherent` (with `cached = false`)
+pub const fn bar1_p2p_aperture(arch: Architecture) -> Aperture {
+    if arch.capability().format == 3 {
+        Aperture::SystemNonCoherent
+    } else {
+        Aperture::SystemCoherent
+    }
+}
+
 /// Issues a BAR0 GPU MMU TLB invalidation for a specific PDB (`pdb_pa == 0` invalidates all PDBs).
 pub fn invalidate_tlb(mmio: &mut impl MmioAccess, pdb_pa: u64, aperture: Aperture) {
     if pdb_pa != 0 {
@@ -492,6 +506,51 @@ impl VaSpace {
                         aperture,
                         protection: Protection::ReadWriteAtomic,
                         cached: true,
+                        access_counters_disabled: false,
+                    },
+                    page_size,
+                )?;
+            }
+        }
+        self.next_va = va.checked_add(span).ok_or(Error::Overflow)?;
+        self.mapped_pages = self.mapped_pages.saturating_add(num_pages as u64);
+        self.tlb_generation = self.tlb_generation.wrapping_add(1);
+        Ok(va)
+    }
+
+    /// Maps a peer GPU's PCIe BAR1 physical aperture into this `VaSpace` using uncached
+    /// `ReadWriteAtomic` leaf PTEs suitable for cross-adapter BAR1 P2P (GMMU V2 Ada & V3 Blackwell).
+    pub fn map_peer_bar1(
+        &mut self,
+        peer_bar1_phys: u64,
+        num_pages: usize,
+        page_size: u64,
+        pte_out: Option<&mut [u64]>,
+    ) -> Result<u64, Error> {
+        if num_pages == 0 || !page_size.is_power_of_two() {
+            return Err(Error::InvalidRange);
+        }
+        let align = page_size.max(K4);
+        let va = (self.next_va + align - 1) & !(align - 1);
+        let span = (num_pages as u64)
+            .checked_mul(page_size)
+            .ok_or(Error::Overflow)?;
+        let aperture = bar1_p2p_aperture(self.arch);
+        if let Some(out) = pte_out {
+            if out.len() < num_pages {
+                return Err(Error::BufferTooSmall);
+            }
+            for (i, slot) in out.iter_mut().take(num_pages).enumerate() {
+                let pa = peer_bar1_phys
+                    .checked_add((i as u64) * page_size)
+                    .ok_or(Error::Overflow)?;
+                *slot = encode_pte(
+                    self.arch,
+                    Pte {
+                        address: pa,
+                        aperture,
+                        protection: Protection::ReadWriteAtomic,
+                        cached: false,
                         access_counters_disabled: false,
                     },
                     page_size,
