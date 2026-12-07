@@ -319,10 +319,21 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
+        // Same product strings as `chip_specs`. Only Blackwell2 (and a missing
+        // identity, which is that row) keeps the captured RTX 5090 name.
         let name: &[u8] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => b"NVIDIA GeForce RTX 3090\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => b"NVIDIA GeForce RTX 2080 Ti\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Pascal) => b"NVIDIA GeForce GTX 1080 Ti\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Maxwell1)
+            | Some(crate::gpu::chip_arch::ArchFamily::Maxwell2) => {
+                b"NVIDIA GeForce GTX 980 Ti\0"
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell1) => b"NVIDIA B200\0",
+            Some(crate::gpu::chip_arch::ArchFamily::Rubin) => b"NVIDIA Rubin GR100\0",
             _ => b"NVIDIA GeForce RTX 5090\0",
         };
         let n = name.len().min(64);
@@ -3353,5 +3364,54 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn kmd_adapter_name_follows_the_family_row() {
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+            }
+        };
+        let cases: &[(ArchFamily, u32, &[u8])] = &[
+            (ArchFamily::Blackwell2, 0x1b2, b"NVIDIA GeForce RTX 5090\0"),
+            (ArchFamily::Ampere, 0x172, b"NVIDIA GeForce RTX 3090\0"),
+            (ArchFamily::Turing, 0x162, b"NVIDIA GeForce RTX 2080 Ti\0"),
+            (ArchFamily::Pascal, 0x132, b"NVIDIA GeForce GTX 1080 Ti\0"),
+            (
+                ArchFamily::Maxwell2,
+                0x122,
+                b"NVIDIA GeForce GTX 980 Ti\0",
+            ),
+            (ArchFamily::Blackwell1, 0x1a0, b"NVIDIA B200\0"),
+            (ArchFamily::Rubin, 0x1c0, b"NVIDIA Rubin GR100\0"),
+            (
+                ArchFamily::Volta,
+                0x140,
+                b"NVIDIA Tesla V100-SXM2-32GB\0",
+            ),
+            (ArchFamily::Hopper, 0x180, b"NVIDIA H100\0"),
+            (ArchFamily::Ada, 0x190, b"NVIDIA GeForce RTX 4090\0"),
+        ];
+        let mut srv = RmServer::new();
+        for &(family, arch_impl, expect) in cases {
+            let mut buf = [0u8; 0xc0];
+            make_nvl_hdr(esc_id::KMD_ADAPTER_INFO, 0xc0)
+                .encode(&mut buf[..0x30])
+                .unwrap();
+            assert_eq!(
+                srv.dispatch_nvl_escape(Some(mk(arch_impl, family)), &mut buf)
+                    .unwrap(),
+                0xc0
+            );
+            let info = KmdAdapterInfo::decode(&buf[0x30..0xc0]).unwrap();
+            assert!(info.adapter_name.starts_with(expect), "{family:?}");
+        }
     }
 }
