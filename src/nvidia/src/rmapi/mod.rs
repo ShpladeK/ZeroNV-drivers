@@ -3196,4 +3196,86 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    fn bare(family: ArchFamily) -> ProbedIdentity {
+        ProbedIdentity {
+            boot0: 0,
+            boot42: 0,
+            boot_id: BootId::decode(0, 0),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    #[test]
+    fn gid_clocks_and_power_stay_on_the_captured_5090() {
+        use controls::cmd;
+        let mut gid = [0u8; 268];
+        gid[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Blackwell2)),
+                cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+                &mut gid
+            ),
+            NvStatus::OK
+        );
+        assert!(gid[0x0c..].starts_with(b"GPU-4e562b85-aa12-0005-8001-10de00000001"));
+
+        gid.fill(0);
+        gid[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Ampere)),
+                cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+                &mut gid
+            ),
+            NvStatus::OK
+        );
+        assert!(gid[0x0c..].starts_with(b"GPU-4e562204-"));
+        assert!(!gid[0x0c..0x40].windows(4).any(|w| w == b"2b85"));
+
+        let mut clk = [0u8; 12];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Blackwell2)),
+                cmd::NV2080_CTRL_CMD_CLK_GET_INFO,
+                &mut clk
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 2_407_000);
+        assert_eq!(
+            u32::from_le_bytes(clk[8..12].try_into().unwrap()),
+            14_000_000
+        );
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Ampere)),
+                cmd::NV2080_CTRL_CMD_CLK_GET_INFO,
+                &mut clk
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
+
+        let mut power = [0u8; 12];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Blackwell2)),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                &mut power
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(power[4..8].try_into().unwrap()), 575_000);
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(bare(ArchFamily::Turing)),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &mut power
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
+    }
 }

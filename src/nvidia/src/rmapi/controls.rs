@@ -680,9 +680,10 @@ fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     }
     let flags = rd32(params, 0x04);
     if (flags & 1) != 0 && params.len() >= 0x0c + 41 {
-        const ASCII_GID: &[u8; 41] = b"GPU-4e562b85-aa12-0005-8001-10de00000001\0";
-        wr32(params, 0x08, ASCII_GID.len() as u32);
-        params[0x0c..0x0c + ASCII_GID.len()].copy_from_slice(ASCII_GID);
+        // Live RTX 5090 string is `GPU-4e562b85-...`. The four hex digits after `4e56` are the PCI id.
+        let ascii_gid = ascii_gpu_gid(specs.pci_device_id);
+        wr32(params, 0x08, ascii_gid.len() as u32);
+        params[0x0c..0x0c + ascii_gid.len()].copy_from_slice(&ascii_gid);
         return NvStatus::OK;
     }
     wr32(params, 0x08, 16);
@@ -714,19 +715,14 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.pci_device_id == 0x2b85 {
-        2_407_000
-    } else {
-        1_530_000
-    };
-    let mem_khz = if specs.pci_device_id == 0x2b85 {
-        14_000_000
-    } else {
-        877_000
-    };
+    // 2407 MHz graphics and 14000 MHz memory are the live RTX 5090 capture.
+    // 1530 / 877 MHz was not a measurement of the other families.
+    if specs.pci_device_id != 0x2b85 {
+        return NvStatus::NOT_SUPPORTED;
+    }
     wr32(params, 0x00, 0x0000_0003); // GPC + MCLK domains
-    wr32(params, 0x04, sm_khz);
-    wr32(params, 0x08, mem_khz);
+    wr32(params, 0x04, 2_407_000);
+    wr32(params, 0x08, 14_000_000);
     NvStatus::OK
 }
 
@@ -735,14 +731,13 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
-        (42_000, 575_000)
-    } else {
-        (38_000, 300_000)
-    };
-    wr32(params, 0x00, draw_mw);
-    wr32(params, 0x04, limit_mw);
-    wr32(params, 0x08, limit_mw);
+    // 42 W draw and 575 W limit are the live RTX 5090 capture. Other families do not inherit 38 W / 300 W.
+    if specs.pci_device_id != 0x2b85 {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    wr32(params, 0x00, 42_000);
+    wr32(params, 0x04, 575_000);
+    wr32(params, 0x08, 575_000);
     NvStatus::OK
 }
 
@@ -756,6 +751,17 @@ fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> Nv
         (1u64 << profile.max_links) - 1
     };
     crate::gpu::nvlink::encode_caps(profile, mask, mask, params)
+}
+
+/// ASCII GPU id. For `0x2b85` this is the live string `GPU-4e562b85-aa12-0005-8001-10de00000001`.
+fn ascii_gpu_gid(pci_device_id: u16) -> [u8; 41] {
+    let mut out = *b"GPU-4e560000-aa12-0005-8001-10de00000001\0";
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out[8] = HEX[((pci_device_id >> 12) & 0xf) as usize];
+    out[9] = HEX[((pci_device_id >> 8) & 0xf) as usize];
+    out[10] = HEX[((pci_device_id >> 4) & 0xf) as usize];
+    out[11] = HEX[(pci_device_id & 0xf) as usize];
+    out
 }
 
 /// Dispatches core `NV0000` / `NV0080` / `NV2080` RM controls on `params` in-place.
