@@ -752,6 +752,24 @@ fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Frequency in kHz for one `NV2080_CTRL_CLK_INFO` domain in the pointer-bearing
+/// `CLK_GET_INFO` list (`0x2080_1002`).
+///
+/// The only captured clocks in this repo are the live RTX 5090 (`10de:2b85`) pair
+/// 2407 MHz GPC/SYS and 14000 MHz MCLK. Every other family, and every other domain
+/// on that 5090, returns 0. 1500 MHz is not a capture and is not reported.
+#[inline(never)]
+pub fn captured_clk_domain_khz(identity: Option<ProbedIdentity>, domain: u32) -> u32 {
+    if chip_specs(identity).pci_device_id != 0x2b85 {
+        return 0;
+    }
+    match domain {
+        0x0000_0020 | 0x0000_0040 => 14_000_000,
+        0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000,
+        _ => 0,
+    }
+}
+
 #[inline(never)]
 fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
