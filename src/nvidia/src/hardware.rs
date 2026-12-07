@@ -399,6 +399,12 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ada,
         Route::BothGsp,
     ),
+    p(
+        0x28a0,
+        "NVIDIA GeForce RTX 4060 Laptop GPU",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
     // --- Hopper (GH100) ---
     p(
         0x2330,
@@ -636,6 +642,7 @@ mod tests {
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
+            (0x28a0, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),
