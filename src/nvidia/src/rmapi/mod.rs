@@ -754,7 +754,8 @@ impl RmServer {
                 }
                 let tel = KmdNvmlTelemetry {
                     temp_c: 38,
-                    power_mw: 42_000,
+                    // 42 W is the live 5090 capture. Other chip ids were not measured.
+                    power_mw: if chip_id == 0x1b2 { 42_000 } else { 0 },
                     fan_pct: 30,
                     // 2407 MHz, 14000 MHz and 575 W are the live 5090 capture.
                     // 1530 / 877 / 300 W on every other chip id were not measured.
@@ -3370,21 +3371,21 @@ mod tests {
                 gsp_firmware: None,
             }
         };
-        // Same three words the 5090 capture returns. Every other chip id is 0.
-        let cases: &[(ArchFamily, u32, u32, u32, u32)] = &[
-            (ArchFamily::Blackwell2, 0x1b2, 2407, 14000, 575_000),
-            (ArchFamily::Ada, 0x190, 0, 0, 0),
-            (ArchFamily::Ampere, 0x172, 0, 0, 0),
-            (ArchFamily::Hopper, 0x180, 0, 0, 0),
-            (ArchFamily::Blackwell1, 0x1a0, 0, 0, 0),
-            (ArchFamily::Rubin, 0x1c0, 0, 0, 0),
-            (ArchFamily::Volta, 0x140, 0, 0, 0),
-            (ArchFamily::Turing, 0x162, 0, 0, 0),
-            (ArchFamily::Pascal, 0x132, 0, 0, 0),
-            (ArchFamily::Maxwell2, 0x122, 0, 0, 0),
+        // Same captured 5090 words. Every other chip id is 0.
+        let cases: &[(ArchFamily, u32, u32, u32, u32, u32)] = &[
+            (ArchFamily::Blackwell2, 0x1b2, 2407, 14000, 575_000, 42_000),
+            (ArchFamily::Ada, 0x190, 0, 0, 0, 0),
+            (ArchFamily::Ampere, 0x172, 0, 0, 0, 0),
+            (ArchFamily::Hopper, 0x180, 0, 0, 0, 0),
+            (ArchFamily::Blackwell1, 0x1a0, 0, 0, 0, 0),
+            (ArchFamily::Rubin, 0x1c0, 0, 0, 0, 0),
+            (ArchFamily::Volta, 0x140, 0, 0, 0, 0),
+            (ArchFamily::Turing, 0x162, 0, 0, 0, 0),
+            (ArchFamily::Pascal, 0x132, 0, 0, 0, 0),
+            (ArchFamily::Maxwell2, 0x122, 0, 0, 0, 0),
         ];
         let mut srv = RmServer::new();
-        for &(family, arch_impl, sm, mem, limit) in cases {
+        for &(family, arch_impl, sm, mem, limit, power) in cases {
             let id = mk(arch_impl, family);
             assert_eq!(id.boot_id.chip_id, arch_impl, "{family:?}");
             let mut tel_pkt = [0u8; 0x78];
@@ -3396,6 +3397,7 @@ mod tests {
             assert_eq!(tel.sm_clock_mhz, sm, "{family:?} sm");
             assert_eq!(tel.mem_clock_mhz, mem, "{family:?} mem");
             assert_eq!(tel.power_limit_mw, limit, "{family:?} limit");
+            assert_eq!(tel.power_mw, power, "{family:?} power");
         }
 
         let mut absent = [0u8; 0x78];
@@ -3407,5 +3409,6 @@ mod tests {
         assert_eq!(tel.sm_clock_mhz, 2407);
         assert_eq!(tel.mem_clock_mhz, 14000);
         assert_eq!(tel.power_limit_mw, 575_000);
+        assert_eq!(tel.power_mw, 42_000);
     }
 }
