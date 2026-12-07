@@ -1129,11 +1129,61 @@ impl Default for RmServer {
     }
 }
 
+/// Family used for the private blob. An admitted PCI id wins over the boot-family fallback.
+fn reported_family(
+    identity: Option<ProbedIdentity>,
+    pci_device_id: u16,
+) -> Option<crate::gpu::chip_arch::ArchFamily> {
+    if pci_device_id != 0 {
+        if let Some(prod) =
+            crate::hardware::admit_pci_device(crate::hardware::NVIDIA_PCI_VENDOR_ID, pci_device_id)
+        {
+            return Some(prod.family);
+        }
+    }
+    identity.map(|id| id.arch_family)
+}
+
+/// PCI device word. `0` keeps the family representative already used by `chip_specs`.
+/// Ampere is `0x2204` (RTX 3090), not the Blackwell `0x2b85` fallback.
+fn reported_pci_dev(identity: Option<ProbedIdentity>, pci_device_id: u16) -> u32 {
+    if pci_device_id != 0 {
+        return u32::from(pci_device_id);
+    }
+    match reported_family(identity, 0) {
+        Some(crate::gpu::chip_arch::ArchFamily::Volta) => 0x1db5,
+        Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x2330,
+        Some(crate::gpu::chip_arch::ArchFamily::Ada) => 0x2684,
+        Some(crate::gpu::chip_arch::ArchFamily::Ampere) => 0x2204,
+        _ => 0x2b85,
+    }
+}
+
+fn reported_adapter_name(identity: Option<ProbedIdentity>, pci_device_id: u16) -> &'static str {
+    if pci_device_id != 0 {
+        if let Some(prod) =
+            crate::hardware::admit_pci_device(crate::hardware::NVIDIA_PCI_VENDOR_ID, pci_device_id)
+        {
+            return prod.name;
+        }
+    }
+    match reported_family(identity, 0) {
+        Some(crate::gpu::chip_arch::ArchFamily::Volta) => "NVIDIA Tesla V100-SXM2-32GB",
+        Some(crate::gpu::chip_arch::ArchFamily::Hopper) => "NVIDIA H100",
+        Some(crate::gpu::chip_arch::ArchFamily::Ada) => "NVIDIA GeForce RTX 4090",
+        Some(crate::gpu::chip_arch::ArchFamily::Ampere) => "NVIDIA GeForce RTX 3090",
+        _ => "NVIDIA GeForce RTX 5090",
+    }
+}
+
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer supporting BOTH
 /// R620 (`621.01`/`621.47`, `0xCDF8` B), R580 (`582.78`, `0xC115` B), and compact (`0x040D` B) UMDs
 /// (`nvwgf2umx.dll`, `nvoglv64.dll`, `nvd3dumx.dll`, `nvcuda64.dll`), aligned with live `[O]` `621.01`.
+///
+/// `pci_device_id` is the admitted id from the adapter (`0` when the caller has not probed one).
 pub fn fill_umdriver_private(
     identity: Option<ProbedIdentity>,
+    pci_device_id: u16,
     adapter_id: u32,
     gpu_id: u32,
     out: &mut [u8],
@@ -1147,21 +1197,19 @@ pub fn fill_umdriver_private(
     }
 
     let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
-        Some(id) => {
-            let dev = match id.arch_family {
-                crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                _ => 0x2b85u32,
-            };
-            (
-                id.boot_id.architecture,
-                id.boot_id.implementation,
-                (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
-                dev,
-            )
-        }
-        None => (0x1b0, 0x2, 0xa1, 0x2b85),
+        Some(id) => (
+            id.boot_id.architecture,
+            id.boot_id.implementation,
+            (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
+            reported_pci_dev(identity, pci_device_id),
+        ),
+        None => (0x1b0, 0x2, 0xa1, reported_pci_dev(None, pci_device_id)),
+    };
+    // `0x1761:19da` is the live RTX 5090 board. Other devices do not inherit it.
+    let pci_subsys = if pci_dev_id == 0x2b85 {
+        0x1761_19dau32
+    } else {
+        0
     };
 
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
@@ -1201,7 +1249,7 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(&pci_subsys.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1276,17 +1324,21 @@ pub fn fill_umdriver_private(
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
-        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
+        let family = reported_family(identity, pci_device_id);
+        // Ampere VRAM is the existing `chip_specs` family row (RTX 3090, 24 GiB), not a per-SKU figure.
+        let vram_bytes: u64 = match family {
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => 24u64 * 1024 * 1024 * 1024,
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
         out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
         // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
-        let classes: &[u32] = match identity.map(|id| id.arch_family) {
+        // Ampere class ids are the public NVIDIA headers `clc7c0.h`, `clc797.h`, `clc7b5.h`, `clc56f.h`.
+        let classes: &[u32] = match family {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
             }
@@ -1295,6 +1347,9 @@ pub fn fill_umdriver_private(
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                &[0xc7c0, 0xc797, 0xc7b5, 0xc56f, 0x90f1, 0x2080, 0x0080]
             }
             _ => &[
                 0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
@@ -1314,16 +1369,20 @@ pub fn fill_umdriver_private(
         // Internal shader/SM architecture IDs read by nvwgf2umx.dll during D3D12 device init:
         // - +0x024f: SM architecture version (e.g. 0x0809=Ada, 0x0900=Hopper, 0x0A03=Blackwell)
         // - +0x1893: shader binary ISA arch (e.g. 0x7000=Volta, 0x9000=Ada, 0x9001=Hopper, 0x9003=Blackwell)
-        let (sm_arch_id, shader_isa_id): (u32, u32) = match identity.map(|id| id.arch_family) {
+        // Ampere SM-arch and shader-ISA words are not live-verified. `0` avoids copying the Blackwell ids.
+        let (sm_arch_id, shader_isa_id): (u32, u32) = match family {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => (0, 0),
             _ => (0x0a04, 0x9004),
         };
-        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
+        // Ampere SM count is the `chip_specs` family row (GA102 / RTX 3090), not a laptop SKU count.
+        let (sm_count, warps_per_sm): (u32, u32) = match family {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => (82, 48),
             _ => (170, 48),
         };
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
@@ -1342,12 +1401,7 @@ pub fn fill_umdriver_private(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ => b"NVIDIA GeForce RTX 5090",
-        };
+        let name = reported_adapter_name(identity, pci_device_id).as_bytes();
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
@@ -1931,7 +1985,7 @@ mod tests {
         out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
         out[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
 
-        fill_umdriver_private(Some(id), 1, 0x0100, &mut out).unwrap();
+        fill_umdriver_private(Some(id), 0, 1, 0x0100, &mut out).unwrap();
         assert_eq!(u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()), 0);
         assert_eq!(
             u32::from_le_bytes(out[0x3df8..0x3dfc].try_into().unwrap()),
@@ -1941,6 +1995,80 @@ mod tests {
             u32::from_le_bytes(out[0x3e04..0x3e08].try_into().unwrap()),
             0x0100
         );
+    }
+
+    #[test]
+    fn ampere_umdriver_private_does_not_claim_rtx_5090() {
+        let boot42 = (0x172 << 20) | (0x4 << 16) | (0x1 << 12);
+        let id = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
+        fill_umdriver_private(Some(id), 0x2484, 1, 0x0100, &mut out).unwrap();
+
+        assert_eq!(
+            u32::from_le_bytes(out[0x30..0x34].try_into().unwrap()),
+            0x2484
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x3c..0x40].try_into().unwrap()),
+            0x2484_10de
+        );
+        assert_eq!(u32::from_le_bytes(out[0x34..0x38].try_into().unwrap()), 0);
+        let expect_name = b"NVIDIA GeForce RTX 3070";
+        for (i, &byte) in expect_name.iter().enumerate() {
+            assert_eq!(out[0xccf8 + i * 2], byte);
+            assert_eq!(out[0xccf9 + i * 2], 0);
+        }
+        assert_eq!(out[0xccf8 + expect_name.len() * 2], 0);
+        let count = u32::from_le_bytes(out[0xb998..0xb99c].try_into().unwrap()) as usize;
+        let expect_classes = [0xc7c0u32, 0xc797, 0xc7b5, 0xc56f, 0x90f1, 0x2080, 0x0080];
+        assert_eq!(count, expect_classes.len());
+        for (i, &cls) in expect_classes.iter().enumerate() {
+            let off = 0xb99c + i * 4;
+            assert_eq!(
+                u32::from_le_bytes(out[off..off + 4].try_into().unwrap()),
+                cls
+            );
+        }
+        assert_eq!(
+            u32::from_le_bytes(out[0x022f..0x0233].try_into().unwrap()),
+            82
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x024f..0x0253].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x1893..0x1897].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xb968..0xb970].try_into().unwrap()),
+            24u64 * 1024 * 1024 * 1024
+        );
+
+        let mut fallback = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fallback[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        fallback[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
+        fill_umdriver_private(Some(id), 0, 1, 0x0100, &mut fallback).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(fallback[0x30..0x34].try_into().unwrap()),
+            0x2204
+        );
+        let expect_fallback = b"NVIDIA GeForce RTX 3090";
+        for (i, &byte) in expect_fallback.iter().enumerate() {
+            assert_eq!(fallback[0xccf8 + i * 2], byte);
+            assert_eq!(fallback[0xccf9 + i * 2], 0);
+        }
+        assert_eq!(fallback[0xccf8 + expect_fallback.len() * 2], 0);
     }
 
     fn make_nvl_hdr(escape_id: u32, size: u32) -> NvlEscapeHeader {
@@ -2716,7 +2844,7 @@ mod tests {
         let mut r620_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         r620_buf[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
         r620_buf[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
-        fill_umdriver_private(Some(gb202), 1, 0x0100, &mut r620_buf).unwrap();
+        fill_umdriver_private(Some(gb202), 0, 1, 0x0100, &mut r620_buf).unwrap();
         assert_eq!(
             u32::from_le_bytes(r620_buf[0x08..0x0c].try_into().unwrap()) as usize,
             UMDRIVERPRIVATE_SIZE_621
@@ -2730,7 +2858,7 @@ mod tests {
         let mut r580_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
         r580_buf[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
         r580_buf[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
-        fill_umdriver_private(Some(gv100), 1, 0x0100, &mut r580_buf).unwrap();
+        fill_umdriver_private(Some(gv100), 0, 1, 0x0100, &mut r580_buf).unwrap();
         assert_eq!(
             u32::from_le_bytes(r580_buf[0x08..0x0c].try_into().unwrap()) as usize,
             UMDRIVERPRIVATE_SIZE_582
@@ -2831,7 +2959,7 @@ mod tests {
         let mut u621 = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         u621[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
         u621[0x0c..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
-        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u621).unwrap();
+        fill_umdriver_private(Some(gb202), 0, 1, 0x0600, &mut u621).unwrap();
         assert_eq!(
             u32::from_le_bytes(u621[0x0c..0x10].try_into().unwrap()),
             NVL_ESC_KMD_SIGNATURE
@@ -2858,7 +2986,7 @@ mod tests {
         );
 
         let mut u40d = vec![0u8; UMDRIVERPRIVATE_COMPACT_SIZE];
-        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u40d).unwrap();
+        fill_umdriver_private(Some(gb202), 0, 1, 0x0600, &mut u40d).unwrap();
         assert_eq!(
             u32::from_le_bytes(u40d[0x34..0x38].try_into().unwrap()),
             0x2b85
@@ -2995,7 +3123,7 @@ mod tests {
 
         // 1. UMDRIVERPRIVATE (0xCDF8) Wave 16 CUDA/NVML fields
         let mut u621 = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
-        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u621).unwrap();
+        fill_umdriver_private(Some(gb202), 0, 1, 0x0600, &mut u621).unwrap();
         assert_eq!(
             u32::from_le_bytes(u621[0x00f0..0x00f4].try_into().unwrap()),
             0x2
