@@ -288,6 +288,11 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     }
 }
 
+/// PCIe generation from the same family row as `NV2080_CTRL_CMD_BUS_GET_INFO_V2`.
+pub(crate) fn family_pcie_gen(identity: Option<ProbedIdentity>) -> u32 {
+    chip_specs(identity).pcie_gen
+}
+
 #[inline(always)]
 fn rd32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
