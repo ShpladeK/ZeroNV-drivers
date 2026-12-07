@@ -362,6 +362,16 @@ fn handle_gpu_attached_ids(gpu_id: u32, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// NUL-terminated product name for the `szName` pointer of
+/// `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (`0x0000_0202`).
+///
+/// Bytes come from the existing `chip_specs` row. No identity stays on the
+/// captured RTX 5090 string; other families do not borrow that name.
+#[inline(never)]
+pub fn gpu_id_info_product_name(identity: Option<ProbedIdentity>) -> &'static [u8] {
+    chip_specs(identity).name
+}
+
 #[inline(never)]
 fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvStatus {
     if params.len() < 32 {
