@@ -3354,4 +3354,43 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    fn identity_for_arch(arch_impl: u32) -> ProbedIdentity {
+        let boot42 = arch_impl << 20;
+        let boot_id = BootId::decode(0, boot42);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id,
+            arch_family: boot_id.arch_family().unwrap(),
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    #[test]
+    fn gpu_id_info_name_stays_on_the_chip_specs_row() {
+        let rtx5090 = b"NVIDIA GeForce RTX 5090\0";
+        assert_eq!(controls::gpu_id_info_product_name(None), rtx5090);
+        let gb202 = identity_for_arch(0x1b2);
+        assert_eq!(gb202.arch_family, ArchFamily::Blackwell2);
+        assert_eq!(controls::gpu_id_info_product_name(Some(gb202)), rtx5090);
+        let rows: [(u32, ArchFamily, &[u8]); 9] = [
+            (0x120, ArchFamily::Maxwell2, b"NVIDIA GeForce GTX 980 Ti\0"),
+            (0x130, ArchFamily::Pascal, b"NVIDIA GeForce GTX 1080 Ti\0"),
+            (0x140, ArchFamily::Volta, b"NVIDIA Tesla V100-SXM2-32GB\0"),
+            (0x160, ArchFamily::Turing, b"NVIDIA GeForce RTX 2080 Ti\0"),
+            (0x170, ArchFamily::Ampere, b"NVIDIA GeForce RTX 3090\0"),
+            (0x180, ArchFamily::Hopper, b"NVIDIA H100\0"),
+            (0x190, ArchFamily::Ada, b"NVIDIA GeForce RTX 4090\0"),
+            (0x1a0, ArchFamily::Blackwell1, b"NVIDIA B200\0"),
+            (0x1c0, ArchFamily::Rubin, b"NVIDIA Rubin GR100\0"),
+        ];
+        for (arch_impl, family, name) in rows {
+            let id = identity_for_arch(arch_impl);
+            assert_eq!(id.arch_family, family);
+            assert_eq!(controls::gpu_id_info_product_name(Some(id)), name);
+            assert!(!name.windows(4).any(|w| w == b"5090"));
+        }
+    }
 }
