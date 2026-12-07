@@ -542,7 +542,10 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
     wr32(params, 0x04, impl_id);
     wr32(params, 0x08, rev);
     if params.len() >= 16 {
-        wr32(params, 0x0c, 1); // subRevision (live-verified [O] on GB202 A1)
+        // subRevision 1 is the live GB202 A1 capture. No identity stays on that
+        // chip id; every other chip id keeps 0.
+        let chip_id = identity.map_or(0x1b2, |id| id.boot_id.chip_id);
+        wr32(params, 0x0c, u32::from(chip_id == 0x1b2));
     }
     NvStatus::OK
 }

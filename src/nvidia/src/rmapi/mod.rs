@@ -3354,4 +3354,33 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn mc_arch_subrevision_stays_on_the_captured_5090() {
+        use controls::cmd;
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+            }
+        };
+        let sub_rev = |id: Option<ProbedIdentity>| {
+            let mut arch = [0u8; 16];
+            assert_eq!(
+                controls::dispatch_rm_control(id, cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO, &mut arch),
+                NvStatus::OK
+            );
+            u32::from_le_bytes(arch[12..16].try_into().unwrap())
+        };
+        assert_eq!(sub_rev(None), 1);
+        assert_eq!(sub_rev(Some(mk(0x1b2, ArchFamily::Blackwell2))), 1);
+        assert_eq!(sub_rev(Some(mk(0x170, ArchFamily::Ampere))), 0);
+        assert_eq!(sub_rev(Some(mk(0x140, ArchFamily::Volta))), 0);
+        assert_eq!(sub_rev(Some(mk(0x190, ArchFamily::Ada))), 0);
+    }
 }
