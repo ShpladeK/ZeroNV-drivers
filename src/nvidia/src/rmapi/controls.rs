@@ -34,7 +34,7 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
     pub const NV0000_CTRL_CMD_GPU_ATTACH_IDS: u32 = 0x0000_0215;
     pub const NV0000_CTRL_CMD_GPU_DETACH_IDS: u32 = 0x0000_0216;
-    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_021b;
+    pub const NV0000_CTRL_CMD_GPU_GET_PCI_INFO: u32 = 0x0000_021b;
     pub const NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET: u32 = 0x0000_0279;
     pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
     pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
@@ -397,6 +397,29 @@ fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvSta
         wr32(params, 0x0c, 0); // subDeviceInstance
         wr32(params, 0x10, eff_id); // boardId
     }
+    NvStatus::OK
+}
+
+/// `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`0x0000_021b`, 12 bytes = `0x0c`):
+/// `+0x00 gpuId: u32` (in), `+0x04 domain: u32` (out), `+0x08 bus: u16` (out), `+0x0a slot: u16` (out).
+///
+/// Verified `[A]` in `621.47` `nvml.dll` (`0x180090F28`, `0x180167DC1`) and live `[O]` against
+/// stock `621.47` `\\.\NvAdminDevice`.
+#[inline(never)]
+fn handle_gpu_pci_info(default_gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let req_gpu_id = rd32(params, 0x00);
+    if req_gpu_id == u32::MAX || req_gpu_id != default_gpu_id {
+        return NvStatus::OBJECT_NOT_FOUND;
+    }
+    let domain = (default_gpu_id >> 16) & 0xffff;
+    let bus = ((default_gpu_id >> 8) & 0xff) as u16;
+    let slot = (default_gpu_id & 0xff) as u16;
+    wr32(params, 0x04, domain);
+    params[0x08..0x0a].copy_from_slice(&bus.to_le_bytes());
+    params[0x0a..0x0c].copy_from_slice(&slot.to_le_bytes());
     NvStatus::OK
 }
 
@@ -839,9 +862,10 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS
         | cmd::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
         | cmd::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => NvStatus::OK,
-        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS | cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
+        cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO => handle_gpu_pci_info(gpu_id, params),
+        cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
             if params.len() >= 12 {
-                wr32(params, 0x04, 0); // status = NV_OK / not draining
+                wr32(params, 0x04, 0); // not draining
                 wr32(params, 0x08, 0);
             }
             NvStatus::OK

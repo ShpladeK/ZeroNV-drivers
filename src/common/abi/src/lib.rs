@@ -42,7 +42,7 @@ impl NvStatus {
     pub const INVALID_DATA: Self = Self(0x25);
     pub const INVALID_LOCK_STATE: Self = Self(0x2f);
     pub const INVALID_OBJECT_HANDLE: Self = Self(0x33);
-    pub const OBJECT_NOT_FOUND: Self = Self(0x39);
+    pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
@@ -309,6 +309,7 @@ mod tests {
         assert!(NtStatus::SUCCESS.is_success());
         assert!(!NtStatus::INVALID_PARAMETER.is_success());
         assert_eq!(NtStatus::from_nv_status(NvStatus::OK), NtStatus::SUCCESS);
+        assert_eq!(NvStatus::OBJECT_NOT_FOUND.0, 0x57);
         assert_eq!(
             NtStatus::from_nv_status(NvStatus::NOT_SUPPORTED),
             NtStatus::NOT_SUPPORTED

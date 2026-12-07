@@ -3157,12 +3157,11 @@ mod tests {
         let map_rep = RmMapMemoryDma::decode(&map_buf[NVL_ESC_HEADER_BYTES..]).unwrap();
         assert_eq!(map_rep.status, NvStatus::NOT_SUPPORTED.0);
 
-        // 5. NV0000 attach controls & 0x2080_0406 timer correlation & 0x0000_0101 pointer preservation
+        // 5. NV0000 attach/PCI controls & 0x2080_0406 timer correlation & 0x0000_0101 pointer preservation
         let mut attach = [0u8; 16];
         for c in [
             cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS,
             cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS,
-            0x0000_021b,
             0x0000_0279,
             0x0000_0289,
             0x0000_0290,
@@ -3172,6 +3171,20 @@ mod tests {
                 NvStatus::OK
             );
         }
+        let mut pci_info = [0u8; 12];
+        pci_info[0..4].copy_from_slice(&0x0600u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                0x0600,
+                cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                &mut pci_info
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(pci_info[4..8].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(pci_info[8..10].try_into().unwrap()), 6);
+        assert_eq!(u16::from_le_bytes(pci_info[10..12].try_into().unwrap()), 0);
         let mut corr = [0u8; 32];
         corr[1] = 1;
         assert_eq!(
@@ -3194,6 +3207,124 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
+        );
+    }
+
+    #[test]
+    fn gpu_get_pci_info_reports_bus_id_and_matches_stock_621_errors() {
+        use controls::cmd;
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: 0x1b20_00a1,
+            boot_id: BootId::decode(0, 0x1b20_00a1),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+
+        // 1. Direct dispatch on Bus 6 (0x0600 -> 00000000:06:00.0)
+        let mut params = [0u8; 12];
+        params[0..4].copy_from_slice(&0x0600u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                0x0600,
+                cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                &mut params,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(params[0..4].try_into().unwrap()), 0x0600);
+        assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(params[8..10].try_into().unwrap()), 6);
+        assert_eq!(u16::from_le_bytes(params[10..12].try_into().unwrap()), 0);
+
+        // 2. Non-zero PCI domain, bus, and slot encoded in gpu_id (domain=2, bus=1, slot=3)
+        let encoded_id: u32 = (2 << 16) | (1 << 8) | 3;
+        params.fill(0);
+        params[0..4].copy_from_slice(&encoded_id.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                encoded_id,
+                cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                &mut params,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(params[8..10].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(params[10..12].try_into().unwrap()), 3);
+
+        // 3. Mismatched / zero / invalid gpuId returns NV_ERR_OBJECT_NOT_FOUND (0x57),
+        // matching live [O] stock 621.47 and nvml.dll 0x180090F6A (`cmp eax, 57h`).
+        for bad_id in [0u32, 0xdead_beef, u32::MAX] {
+            let mut bad = [0u8; 12];
+            bad[0..4].copy_from_slice(&bad_id.to_le_bytes());
+            assert_eq!(
+                controls::dispatch_rm_control_with_gpu_id(
+                    Some(gb202),
+                    0x0600,
+                    cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                    &mut bad,
+                ),
+                NvStatus::OBJECT_NOT_FOUND
+            );
+            assert_eq!(bad[4..12], [0u8; 8]);
+        }
+
+        // 4. Short buffer (< 12 bytes) returns NV_ERR_INVALID_ARGUMENT (0x1f).
+        let mut short = [0u8; 8];
+        short[0..4].copy_from_slice(&0x0600u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                0x0600,
+                cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                &mut short,
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+
+        // 5. End-to-end RmServer inline control escape (0x0500_002b) as invoked by nvml.dll.
+        let mut srv = RmServer::new();
+        srv.set_gpu_id(0x0600);
+        let h_client = srv.alloc_root(0).unwrap();
+        let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 12;
+        let mut esc = vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client,
+            h_object: h_client,
+            cmd: cmd::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+            params_size: 12,
+            status: 0,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        let p_off = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE;
+        esc[p_off..p_off + 4].copy_from_slice(&0x0600u32.to_le_bytes());
+
+        srv.dispatch_nvl_escape(Some(gb202), &mut esc).unwrap();
+        let ch = RmControlInlineHeader::decode(
+            &esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(ch.status, NvStatus::OK.0);
+        assert_eq!(
+            &esc[p_off..p_off + 12],
+            &[0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]
         );
     }
 }
