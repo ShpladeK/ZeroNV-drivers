@@ -1277,23 +1277,53 @@ pub fn fill_umdriver_private(
         {
             const FB_CACHE_OFF: usize = 0x11ab;
             const FB_CACHE_COUNT: usize = 69;
-            let vram_kb: u32 = match identity.map(|id| id.arch_family) {
-                Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
+            // 32607 MiB, GDDR7, 96 MiB L2, 16 FBPs and strap 256 are the live 5090
+            // capture. Other rows use the chip_specs VRAM and bus width; those fields stay 0.
+            let family = identity.map(|id| id.arch_family);
+            let captured_5090 =
+                family.is_none_or(|f| f == crate::gpu::chip_arch::ArchFamily::Blackwell2);
+            let vram_kb: u32 = match family {
+                Some(crate::gpu::chip_arch::ArchFamily::Ada)
+                | Some(crate::gpu::chip_arch::ArchFamily::Ampere) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Turing)
+                | Some(crate::gpu::chip_arch::ArchFamily::Pascal) => 11 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Maxwell1)
+                | Some(crate::gpu::chip_arch::ArchFamily::Maxwell2) => 6 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Blackwell1) => 192 * 1024 * 1024,
+                Some(crate::gpu::chip_arch::ArchFamily::Rubin) => 256 * 1024 * 1024,
                 _ => 32_607 * 1024,
+            };
+            let bus_width: u32 = match family {
+                Some(crate::gpu::chip_arch::ArchFamily::Volta) => 4096,
+                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 5120,
+                Some(crate::gpu::chip_arch::ArchFamily::Blackwell1)
+                | Some(crate::gpu::chip_arch::ArchFamily::Rubin) => 8192,
+                Some(crate::gpu::chip_arch::ArchFamily::Ada)
+                | Some(crate::gpu::chip_arch::ArchFamily::Ampere)
+                | Some(crate::gpu::chip_arch::ArchFamily::Maxwell1)
+                | Some(crate::gpu::chip_arch::ArchFamily::Maxwell2) => 384,
+                Some(crate::gpu::chip_arch::ArchFamily::Turing)
+                | Some(crate::gpu::chip_arch::ArchFamily::Pascal) => 352,
+                _ => 512,
+            };
+            let (ram_type, partitions, strap, l2_bytes, fbp_count) = if captured_5090 {
+                (18u32, 16u32, 256u32, 96 * 1024 * 1024, 16u32)
+            } else {
+                (0, 0, 0, 0, 0)
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
                     0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
-                    0x02 => 18,                           // RAM_TYPE = GDDR7
-                    0x05 => 512,                          // BUS_WIDTH
-                    0x06 => 16,                           // PARTITION_COUNT
-                    0x07 => 256,                          // RAM_CFG_STRAP
-                    0x10 => 96 * 1024 * 1024,             // L2_CACHE_SIZE (96 MiB)
-                    0x15 => 16,                           // FBP_COUNT
+                    0x02 => ram_type,   // RAM_TYPE, GDDR7 only on the 5090 capture
+                    0x05 => bus_width,  // BUS_WIDTH from chip_specs
+                    0x06 => partitions, // PARTITION_COUNT
+                    0x07 => strap,      // RAM_CFG_STRAP
+                    0x10 => l2_bytes,   // L2_CACHE_SIZE
+                    0x15 => fbp_count,  // FBP_COUNT
                     _ => 0,
                 };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
@@ -3353,5 +3383,61 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn umd_fb_cache_keeps_captured_5090_geometry() {
+        let mk = |family: ArchFamily| {
+            let boot42 = (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+            }
+        };
+        let fill = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(id, 1, 0x0100, &mut out).unwrap();
+            out
+        };
+        let fb = |buf: &[u8], idx: u32| {
+            let off = 0x11ab + (idx as usize) * 8;
+            assert_eq!(
+                u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                idx
+            );
+            u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap())
+        };
+        let captured = fill(None);
+        let blackwell2 = fill(Some(mk(ArchFamily::Blackwell2)));
+        for (idx, val) in [
+            (0x00u32, 32_607 * 1024),
+            (0x02, 18),
+            (0x05, 512),
+            (0x06, 16),
+            (0x07, 256),
+            (0x10, 96 * 1024 * 1024),
+            (0x15, 16),
+        ] {
+            assert_eq!(fb(&captured, idx), val);
+            assert_eq!(fb(&blackwell2, idx), val);
+        }
+        let ampere = fill(Some(mk(ArchFamily::Ampere)));
+        let pascal = fill(Some(mk(ArchFamily::Pascal)));
+        let volta = fill(Some(mk(ArchFamily::Volta)));
+        assert_eq!(fb(&ampere, 0x00), 24 * 1024 * 1024);
+        assert_eq!(fb(&ampere, 0x05), 384);
+        assert_eq!(fb(&pascal, 0x00), 11 * 1024 * 1024);
+        assert_eq!(fb(&pascal, 0x05), 352);
+        assert_eq!(fb(&volta, 0x00), 32 * 1024 * 1024);
+        assert_eq!(fb(&volta, 0x05), 4096);
+        for idx in [0x02u32, 0x06, 0x07, 0x10, 0x15] {
+            assert_eq!(fb(&ampere, idx), 0);
+            assert_eq!(fb(&pascal, idx), 0);
+            assert_eq!(fb(&volta, idx), 0);
+        }
     }
 }
