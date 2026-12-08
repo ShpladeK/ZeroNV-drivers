@@ -1475,12 +1475,14 @@ pub fn fill_umdriver_private(
         // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
         // Entry `0x0d` (`GPU_GART_SIZE` in MiB) MUST be non-zero so `nvBaseAllocator` initializes
         // non-zero system-memory/pushbuffer pool capacity during `vkCreateDevice`.
+        // Index 0x02 is the chip_specs generation. Gen5 stays on GB202 and a missing identity.
+        let pcie_gen = controls::family_pcie_gen(identity);
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
             let val: u32 = match idx {
                 0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
                 0x01 => 16,                   // PCIE_GPU_LINK_LINECAPS (x16)
-                0x02 => 5,                    // PCIE_GEN (Gen5)
+                0x02 => pcie_gen,             // PCIE_GEN
                 0x03 => 0x0000_000f,          // P2P caps unlocked
                 0x0b => 0x01,                 // COHERENT_DMA_FLAGS
                 0x0c => 0x01,                 // NONCOHERENT_DMA_FLAGS
@@ -3353,5 +3355,68 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn umd_bus_cache_pcie_gen_follows_the_family_row() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        // Same generations as `chip_specs`, which live `BUS_GET_INFO_V2` index 0x02 already returns.
+        let cases: &[(ArchFamily, u32)] = &[
+            (ArchFamily::Blackwell2, 5),
+            (ArchFamily::Ada, 4),
+            (ArchFamily::Ampere, 4),
+            (ArchFamily::Hopper, 5),
+            (ArchFamily::Blackwell1, 5),
+            (ArchFamily::Rubin, 6),
+            (ArchFamily::Volta, 3),
+            (ArchFamily::Turing, 3),
+            (ArchFamily::Pascal, 3),
+            (ArchFamily::Maxwell2, 3),
+        ];
+        let cached = |buf: &[u8], idx: u32| -> u32 {
+            let off = 0x13d3 + (idx as usize) * 8;
+            assert_eq!(
+                u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                idx
+            );
+            u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap())
+        };
+        for &(family, expect) in cases {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(Some(mk(family)), 1, 0x0600, &mut out).unwrap();
+            assert_eq!(cached(&out, 0x02), expect, "{family:?}");
+            assert_eq!(cached(&out, 0x01), 16, "{family:?} lanes");
+            assert_eq!(cached(&out, 0x00), 0x03, "{family:?} bus type");
+            assert_eq!(cached(&out, 0x0d), 0x0001_0000, "{family:?} gart");
+
+            let mut bus = [0u8; 12];
+            bus[0..4].copy_from_slice(&1u32.to_le_bytes());
+            bus[4..8].copy_from_slice(&0x02u32.to_le_bytes());
+            assert_eq!(
+                controls::dispatch_rm_control(
+                    Some(mk(family)),
+                    controls::cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2,
+                    &mut bus
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(
+                u32::from_le_bytes(bus[8..12].try_into().unwrap()),
+                expect,
+                "{family:?} live bus info"
+            );
+        }
+
+        let mut absent = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(None, 1, 0x0600, &mut absent).unwrap();
+        assert_eq!(cached(&absent, 0x02), 5);
     }
 }
