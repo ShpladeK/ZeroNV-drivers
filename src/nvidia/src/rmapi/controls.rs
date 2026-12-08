@@ -652,7 +652,14 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
             0x17 => 1,              // MIN_WARP_PER_SM
             0x1a => 1,              // THREAD_STACK_SCALING_FACTOR
             0x20 => 2,              // LITTER_NUM_SM_PER_TPC
-            0x22 => 16,             // LITTER_NUM_FBPS
+            // 16 FBPs is the captured GB202 row. Other chip_specs rows do not inherit it.
+            0x22 => {
+                if specs.pci_device_id == 0x2b85 {
+                    16
+                } else {
+                    0
+                }
+            }
             _ => 0,
         };
         wr32(entries, base + 4, val);
@@ -1086,5 +1093,52 @@ pub fn dispatch_rm_control_with_gpu_id(
             }
         }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::chip_arch::BootId;
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn identity(family: ArchFamily) -> ProbedIdentity {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    fn gr_data(id: Option<ProbedIdentity>, idx: u32) -> u32 {
+        let mut entries = [0u8; 8];
+        entries[0..4].copy_from_slice(&idx.to_le_bytes());
+        fill_gr_info_entries(id, &mut entries);
+        u32::from_le_bytes(entries[4..8].try_into().unwrap())
+    }
+
+    #[test]
+    fn gr_fbp_count_stays_on_the_captured_gb202() {
+        assert_eq!(gr_data(None, 0x22), 16);
+        assert_eq!(gr_data(Some(identity(ArchFamily::Blackwell2)), 0x22), 16);
+        assert_eq!(gr_data(Some(identity(ArchFamily::Blackwell2)), 0x00), 170);
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell2,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(gr_data(Some(identity(family)), 0x22), 0);
+        }
+        assert_eq!(gr_data(Some(identity(ArchFamily::Ampere)), 0x00), 82);
     }
 }
