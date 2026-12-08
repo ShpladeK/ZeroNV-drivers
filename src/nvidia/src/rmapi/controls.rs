@@ -400,12 +400,11 @@ fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvSta
     NvStatus::OK
 }
 
-#[inline(never)]
-fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    const CLASSES: [u32; 21] = [
+/// Class ids already listed for Volta, Hopper and Ada. Families without that
+/// row keep the three ids those lists share. Blackwell engine classes stay on
+/// Blackwell2 and a missing identity. No class id is added here.
+fn classlist_for_family(family: Option<ArchFamily>) -> &'static [u32] {
+    const BLACKWELL: &[u32] = &[
         0x0080, // NV01_DEVICE_0
         0x2080, // NV20_SUBDEVICE_0
         0x90f1, // FERMI_VASPACE_A
@@ -428,9 +427,28 @@ fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
         0xcefa, // NVCEFA_VIDEO_OFA (Blackwell OFA)
         0xc9d1, // NVC9D1_VIDEO_NVJPG (NVJPG)
     ];
-    let cap = ((params.len() - 4) / 4).min(CLASSES.len());
+    const VOLTA: &[u32] = &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080];
+    const HOPPER: &[u32] = &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080];
+    const ADA: &[u32] = &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080];
+    const SHARED: &[u32] = &[0x90f1, 0x2080, 0x0080];
+    match family {
+        Some(ArchFamily::Volta) => VOLTA,
+        Some(ArchFamily::Hopper) => HOPPER,
+        Some(ArchFamily::Ada) => ADA,
+        None | Some(ArchFamily::Blackwell2) => BLACKWELL,
+        _ => SHARED,
+    }
+}
+
+#[inline(never)]
+fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let classes = classlist_for_family(identity.map(|id| id.arch_family));
+    let cap = ((params.len() - 4) / 4).min(classes.len());
     wr32(params, 0, cap as u32);
-    for (i, &cls) in CLASSES[..cap].iter().enumerate() {
+    for (i, &cls) in classes[..cap].iter().enumerate() {
         wr32(params, 4 + i * 4, cls);
     }
     NvStatus::OK
@@ -908,7 +926,7 @@ pub fn dispatch_rm_control_with_gpu_id(
             wr32(params, 0, 0); // NONE / bare-metal (no hypervisor penalty)
             NvStatus::OK
         }
-        cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(params),
+        cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(identity, params),
         cmd::NV0080_CTRL_CMD_FB_GET_CAPS_V2 | cmd::NV0080_CTRL_CMD_FIFO_GET_CAPS_V2 => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -1086,5 +1104,81 @@ pub fn dispatch_rm_control_with_gpu_id(
             }
         }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::chip_arch::BootId;
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn identity(family: ArchFamily) -> ProbedIdentity {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    fn classlist(id: Option<ProbedIdentity>) -> (usize, [u32; 21]) {
+        let mut params = [0u8; 4 + 21 * 4];
+        assert_eq!(
+            dispatch_rm_control(id, cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &mut params),
+            NvStatus::OK
+        );
+        let n = u32::from_le_bytes(params[0..4].try_into().unwrap()) as usize;
+        let mut out = [0u32; 21];
+        for i in 0..n {
+            let off = 4 + i * 4;
+            out[i] = u32::from_le_bytes(params[off..off + 4].try_into().unwrap());
+        }
+        (n, out)
+    }
+
+    fn has(list: &[u32], class_id: u32) -> bool {
+        list.iter().any(|&cls| cls == class_id)
+    }
+
+    #[test]
+    fn classlist_v2_keeps_blackwell_engine_classes_on_gb202() {
+        let (n, blackwell) = classlist(None);
+        assert_eq!(n, 21);
+        assert!(has(&blackwell[..n], 0xcec0));
+        let (n2, same) = classlist(Some(identity(ArchFamily::Blackwell2)));
+        assert_eq!(n2, n);
+        assert_eq!(same, blackwell);
+
+        let (nv, volta) = classlist(Some(identity(ArchFamily::Volta)));
+        assert_eq!(
+            &volta[..nv],
+            &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
+        );
+        assert!(!has(&volta[..nv], 0xcec0));
+
+        let (nh, hopper) = classlist(Some(identity(ArchFamily::Hopper)));
+        assert!(has(&hopper[..nh], 0xcbc0));
+        assert!(!has(&hopper[..nh], 0xcec0));
+
+        let (na, ada) = classlist(Some(identity(ArchFamily::Ada)));
+        assert!(has(&ada[..na], 0xc9c0));
+        assert!(!has(&ada[..na], 0xcec0));
+
+        for family in [
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell2,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            let (ns, listed) = classlist(Some(identity(family)));
+            assert_eq!(&listed[..ns], &[0x90f1, 0x2080, 0x0080]);
+            assert!(!has(&listed[..ns], 0xcec0));
+        }
     }
 }
