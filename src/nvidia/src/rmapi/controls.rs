@@ -288,6 +288,38 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     }
 }
 
+/// UUID stored in `UMDRIVERPRIVATE` at `+0x15cb`.
+/// The captured GB202 value stays on pci `0x2b85` (Blackwell2, or no identity).
+/// Other rows stay non-zero using the same bytes as the binary `GPU_GET_GID_INFO` uuid.
+pub(crate) fn umd_gpu_uuid(identity: Option<ProbedIdentity>) -> [u8; 16] {
+    const CAPTURED_GB202: [u8; 16] = [
+        0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
+        0xcf, 0xa2,
+    ];
+    let specs = chip_specs(identity);
+    if specs.pci_device_id == 0x2b85 {
+        return CAPTURED_GB202;
+    }
+    [
+        0x4e,
+        0x56,
+        (specs.pci_device_id >> 8) as u8,
+        (specs.pci_device_id & 0xff) as u8,
+        (specs.sm_count & 0xff) as u8,
+        specs.cc_major as u8,
+        specs.cc_minor as u8,
+        specs.pcie_gen as u8,
+        0x80,
+        0x01,
+        0x10,
+        0xde,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+    ]
+}
+
 #[inline(always)]
 fn rd32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])

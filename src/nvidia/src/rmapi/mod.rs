@@ -1309,11 +1309,9 @@ pub fn fill_umdriver_private(
         out[0x1457..0x145b].copy_from_slice(&0u32.to_le_bytes());
         out[0x1537..0x153b].copy_from_slice(&0u32.to_le_bytes());
         // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
-        const DEFAULT_UUID: [u8; 16] = [
-            0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
-            0xcf, 0xa2,
-        ];
-        out[0x15cb..0x15db].copy_from_slice(&DEFAULT_UUID);
+        // The captured GB202 UUID stays on that board. Other families do not inherit it.
+        let gpu_uuid = controls::umd_gpu_uuid(identity);
+        out[0x15cb..0x15db].copy_from_slice(&gpu_uuid);
         // WDDM DDI version checked at `+0x1763` by `621.01` `nvcuda64.dll` (`cmp eax, 0x2900`).
         out[0x1763..0x1767].copy_from_slice(&0x3200u32.to_le_bytes());
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
@@ -3353,5 +3351,51 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn umd_gpu_uuid_stays_on_the_captured_gb202() {
+        const CAPTURED_GB202: [u8; 16] = [
+            0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
+            0xcf, 0xa2,
+        ];
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let uuid_at = |identity: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(identity, 1, 0x0600, &mut out).unwrap();
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&out[0x15cb..0x15db]);
+            uuid
+        };
+        assert_eq!(uuid_at(None), CAPTURED_GB202);
+        assert_eq!(uuid_at(Some(mk(ArchFamily::Blackwell2))), CAPTURED_GB202);
+        let cases: &[(ArchFamily, u16)] = &[
+            (ArchFamily::Ada, 0x2684),
+            (ArchFamily::Ampere, 0x2204),
+            (ArchFamily::Turing, 0x1e04),
+            (ArchFamily::Pascal, 0x1b06),
+            (ArchFamily::Maxwell2, 0x17c8),
+            (ArchFamily::Volta, 0x1db5),
+            (ArchFamily::Hopper, 0x2330),
+            (ArchFamily::Blackwell1, 0x2901),
+            (ArchFamily::Rubin, 0x3000),
+        ];
+        for &(family, pci_dev) in cases {
+            let uuid = uuid_at(Some(mk(family)));
+            assert_ne!(uuid, CAPTURED_GB202, "{family:?}");
+            assert_ne!(uuid, [0u8; 16], "{family:?}");
+            assert_eq!(uuid[0], 0x4e, "{family:?}");
+            assert_eq!(uuid[1], 0x56, "{family:?}");
+            assert_eq!(uuid[2], (pci_dev >> 8) as u8, "{family:?}");
+            assert_eq!(uuid[3], (pci_dev & 0xff) as u8, "{family:?}");
+        }
     }
 }
