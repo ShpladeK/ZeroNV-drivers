@@ -2604,7 +2604,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
-                let hz: u64 = 2_407_000_000;
+                let (hz, _) = nv_win_core::rmapi::controls::qai_captured_clocks_hz(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                );
                 out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
                 out[0x08..0x10].copy_from_slice(&hz.to_le_bytes());
                 out[0x10..0x18].copy_from_slice(&hz.to_le_bytes());
@@ -2651,7 +2654,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // DXGK_ADAPTER_PERFDATA (d3dkmdt.h, 0x38 B):
                 // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
                 // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
-                let mem_hz: u64 = 14_000_000_000;
+                let (_, mem_hz) = nv_win_core::rmapi::controls::qai_captured_clocks_hz(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                );
                 out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
                 out[0x08..0x10].copy_from_slice(&mem_hz.to_le_bytes());
                 out[0x10..0x18].copy_from_slice(&mem_hz.to_le_bytes());

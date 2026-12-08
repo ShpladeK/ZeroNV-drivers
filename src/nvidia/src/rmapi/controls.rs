@@ -288,6 +288,24 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     }
 }
 
+/// WDDM QueryAdapterInfo perf clocks. 2407 MHz and 14000 MHz stay on pci 0x2b85.
+/// A zero PCI id uses the chip_specs row, so a missing identity stays on GB202.
+pub fn qai_captured_clocks_hz(
+    identity: Option<ProbedIdentity>,
+    pci_device_id: u16,
+) -> (u64, u64) {
+    let pci = if pci_device_id != 0 {
+        pci_device_id
+    } else {
+        chip_specs(identity).pci_device_id
+    };
+    if pci == 0x2b85 {
+        (2_407_000_000, 14_000_000_000)
+    } else {
+        (0, 0)
+    }
+}
+
 #[inline(always)]
 fn rd32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
