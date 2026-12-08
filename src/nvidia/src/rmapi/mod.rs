@@ -3354,4 +3354,47 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn qai_perf_clocks_stay_on_the_captured_5090() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let clocks = |id: Option<ProbedIdentity>, pci: u16| {
+            controls::qai_captured_clocks_hz(id, pci)
+        };
+        assert_eq!(clocks(None, 0), (2_407_000_000, 14_000_000_000));
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Blackwell2)), 0x2b85),
+            (2_407_000_000, 14_000_000_000)
+        );
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Blackwell2)), 0),
+            (2_407_000_000, 14_000_000_000)
+        );
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell2,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(clocks(Some(mk(family)), 0), (0, 0), "{family:?}");
+        }
+        assert_eq!(clocks(Some(mk(ArchFamily::Ampere)), 0x2204), (0, 0));
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Ada)), 0x2b85),
+            (2_407_000_000, 14_000_000_000)
+        );
+    }
 }
